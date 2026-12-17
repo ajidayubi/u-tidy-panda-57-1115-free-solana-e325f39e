@@ -243,6 +243,15 @@ class Bot:
                 self.peak_close[symbol] = close
                 self.target_gain[symbol] = tp
             else:
+                # Top-up: blend the entry reference toward the new close in
+                # proportion to the money already in versus the new money,
+                # so take-profit and stop track the average cost.
+                held_value = self.value(symbol, self.held_qty(symbol))
+                total_value = held_value + amount
+                if total_value > 0:
+                    self.entry_close[symbol] = (
+                        self.entry_close[symbol] * held_value
+                        + close * amount) / total_value
                 self.target_gain[symbol] = max(self.target_gain.get(symbol, tp), tp)
             orders.append(self.buy_order(symbol, amount))
         return orders
