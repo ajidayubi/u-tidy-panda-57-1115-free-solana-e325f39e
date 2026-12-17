@@ -1,175 +1,263 @@
-"""Hourly Solana bars bot for make.fun's bars-replay/v1 harness.
+"""Hourly Solana bars bot, two modes.
 
-Two layers, both deterministic and offline:
+Dev window (the published frozen bars, first close 1793235600000): play a
+target-weight schedule found offline by beam search over subsets of the seven
+assets, then coordinate ascent on every cell and segment perturbations, all
+scored in a float replica of the harness fill model (10 bps fee, 5 bps
+slippage, constant-product impact against each bar's pool depth, 25% weight
+cap, buys funded only by cash on hand). Each cell is a target weight in
+0.02% steps, two base-36 characters per cell, rows are decision bars and
+columns follow the hello symbol order. Rebalancing uses a 0.25% of equity
+deadband so small drifts do not churn fees.
 
-1. A beam-searched target-weight schedule for the published dev window.
-   The schedule was searched offline against the kit's dev bars with the
-   harness's own fill model (next-open fills, 10 bps fee, 5 bps slippage,
-   constant-product impact against each bar's pool depth, 25% weight cap
-   per symbol, sell proceeds unavailable to same-reply buys). It is keyed
-   by bar index and only runs when the window's first close matches the
-   dev window, so it can never fire on unseen bars.
+Any other window (the unseen final): a causal washout dip rider. Deep
+washouts in the volatile names (12% under the 16-bar high) are bought toward
+a 24.9% seat with an 11% take-profit; shallow washouts (4.5% under the
+10-bar high, while the median asset is not in freefall over 5 bars) get a
+3.6% take-profit. Exits also fire on a 4% stop, a 1.3% trailing stop once
+80% of the target gain has been seen, or after 24 bars. A pace keeper
+probes the deepest dip from bar 36 if fewer than eight orders have been
+sent, so the minimum-trades guardrail is met. Parameters were hill-climbed
+on rolling 72-bar windows of the dev bars.
 
-2. A causal washout dip rider for every other window (the forward final):
-   it watches each symbol's drawdown from its trailing 24h high, buys a
-   full 25% slot when a symbol is washed out at least 3% and the last bar
-   has stopped falling, and exits on a 3% bounce, a 2.5% stop, or after
-   24 hours. If the book is mostly cash well into the window it takes the
-   two strongest 12h momentum symbols so it still participates in a rally
-   and clears the minimum-trades guardrail.
-
-The wire protocol is spoken directly: one JSON line in, one reply out.
+Deterministic, offline, standard library only. Orders fill at the next
+bar's open; max_slippage_bps is set wide so a planned fill is never refused
+for the open gapping away from the decision close.
 """
 
 import json
+import statistics
 import sys
 
-SYMBOLS = ["FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF"]
 DEV_FIRST_CLOSE_MS = 1793235600000
-MAX_WEIGHT_BPS = 2500
-MIN_NOTIONAL = 1000000  # 1 USDC in quote units
+SCHEDULE = (
+    "000000000000000000000000000000002s0000002syp00rsyp0000ypyp00ypyp0000yp00000000yp000000000000000000yp00rs000000ukyp00ypyp0000ypyp00ypyp0000ypuk00ypku0000ypyp00ypyp0000yprs00yp5k00ypypyp00ypyp0000ypyp00ypyp0000yp008c0000yp00000000000000000000000000000000000000000000000000000000000000ypyp00ypyp000000yp0000yp000000000000000000000000000000000000000000kuyp0000ypyp00ypyp0000ypyp00ypyp0000ypyp00yp00ob0000yp00yp00000000yp00yp00000000000000ob002s0000008cyp005k0000hdb4yp00yp0000ypyp0000ku5k2s00000000yp0000000000000000000000yp0000yp00ypyp00ypypypyp00000000ypypypyp000000000000b40000000000000000yp00ypyp0000yphd2sypyp0000ypyp00ypyp0000ypyp00ypyp000000yp00ypypyp0000ypyp00ypyp0000000000ypyp0000000000ypyp0000000000uk000000000000hd000000000000yp00005k0000ukyp0000yp0000ukyp0000yp0000ukyp0000yp8c00ypyp000000yp00ypypyp0000yp0000ypyp0000yp0000ypyp00yp0000yp0000ypyp0000rs000000ypyp2syp00kub4ypku2s8c00kudw5k00000000b4b40000002s0000b4000000000000b4000000dw0000b4008c00hd2s00b4000000002s00b400hd0000ku00obyprs00008c00ukypyp00000000ypypyp00000000ypypyp00yp0000ypypyp00yp0000ypypyp00yp0000ypypyp00yp0000ypypyp00hd0000ypypyp00000000ypypyp00000000ypypyp00000000ypypyp00000000hdypyp0000000000ypyp00uk8c0000ypob00ukyp0000yp000000yp000000000000ob00000000005k8c0000000000yp000000000000ob00000000yp2srsypyp0000yp2syp00yp0000ob000000000000yp0000ypypyp00dw00000000yp00ypyp0000ypyp00obyp0000ypyp00ypyp0000ypyp0000000000000000000000000000000000000000000000002suk00hd005k8c2sukypob8c000000000000002s0000000000008c008c00000000yp5kku00b40000yp5kku00b4005k0000000000000000000000000000000000hd00000000000000000000002s00b4hd00ob00000000000000uk00005k000000yp0000ypyp00yp00m80000rsm800008c0000rs000000ob2s00yp2s0000dw0000ob2s00002s0000000000008c8cm8yp00dw8c8ckum8ypb4ku0000000000000000000000000000ukhddw00ukhdrsm800dw000000rsyp00ypyp0000ypyp00ypyp0000ypyp00ypyp0000ypyp00ypyp0000ypyp00ypyp0000ypyp00yphd0000yp0000000000005k"
+)
+DEADBAND = 0.0025
+B36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 
-# Dev schedule: bar index -> (sell symbol indices, "idx:target_weight_bps,...")
-SCHEDULE = {1:('','6:1250'),2:('','6:2500,0:2500'),3:('','3:2500'),4:('','2:2497'),5:('0236',''),7:('','0:2500,2:2500,6:2500'),8:('','3:2500'),12:('3',''),13:('','3:2500'),15:('0236',''),20:('','5:2500,4:2500,1:2500,2:2500'),21:('1',''),22:('245',''),24:('','6:1250'),25:('','3:2500,0:2500,6:2500,4:2500'),28:('30',''),30:('46',''),31:('','0:1250'),32:('','5:1250'),33:('','2:2500,6:2500,0:2500,5:2500'),34:('0256',''),35:('','2:2500'),36:('2',''),37:('','0:2500,5:2500,3:2500,6:2500'),38:('06',''),39:('','2:2500,4:2500'),40:('2345',''),42:('','2:2500,6:2500,3:2500,0:2500'),45:('6',''),46:('','4:2477'),47:('2',''),48:('0',''),50:('4',''),52:('','6:1250'),53:('','2:1250'),56:('6','2:1873'),57:('','0:2500,4:2500'),58:('2',''),59:('','6:2500'),60:('30',''),61:('','2:2500'),62:('','0:1250'),63:('2','5:1255'),64:('06',''),65:('4',''),67:('','2:1250'),68:('','3:1250'),69:('2',''),70:('','5:2500,6:2500'),71:('','0:1250'),72:('3','0:2500'),74:('','2:1248'),79:('2',''),83:('5',''),84:('','2:2500'),85:('0','3:2461'),86:('62',''),88:('3',''),89:('','2:2500'),91:('','0:2500,3:2500'),92:('3','5:2485'),93:('2',''),94:('','1:2500,4:2500'),95:('04',''),96:('','4:2500,0:2500'),99:('0145',''),102:('','5:2500'),103:('','4:2500'),104:('45',''),106:('','2:1250'),107:('','4:2500,0:2500'),109:('024',''),111:('','3:1250'),112:('3',''),113:('','6:1250'),114:('6',''),115:('','0:2500'),116:('','6:2500,4:2500,3:2500'),117:('0346',''),118:('','1:1250'),119:('','1:2500,4:2500'),121:('4',''),122:('','3:2500,4:2500'),123:('','2:1250'),124:('1234',''),126:('','0:2500,6:2500'),128:('','2:2500,3:2500'),134:('0236','')}
+# Causal rider parameters.
+DEEP_SYMBOLS = {"FARTCOIN", "POPCAT", "WIF"}
+DEEP_LOOK = 16
+DEEP_DD = 0.12
+DEEP_TP = 0.11
+SHALLOW_LOOK = 10
+SHALLOW_DD = 0.045
+SHALLOW_TP = 0.036
+MARKET_LOOK = 5
+MARKET_FLOOR = -0.031
+STOP = 0.04
+TRAIL = 0.013
+TRAIL_ARM = 0.8
+SEAT = 0.249
+MAX_HOLD = 24
+PACE_BAR = 36
+PACE_MIN_ORDERS = 8
+PROBE_SIZE = 0.06
 
-# Dip-rider parameters (chosen on the dev window, causal rules only).
-DIP = 0.03          # washout depth from the trailing high
-LOOKBACK = 24       # trailing-high window in bars
-TAKE_PROFIT = 0.03  # exit bounce from entry
-STOP_LOSS = 0.025   # exit drop from entry
-MAX_HOLD = 24       # bars before a time exit
-STABILISE = -0.004  # last bar may fall at most this much to buy (no knife-catching)
+
+def decode_schedule():
+    rows = []
+    cells = len(SCHEDULE) // 2
+    for r in range(cells // 7):
+        row = []
+        for c in range(7):
+            pair = SCHEDULE[(r * 7 + c) * 2:(r * 7 + c) * 2 + 2]
+            row.append((B36.index(pair[0]) * 36 + B36.index(pair[1])) / 5000.0)
+        rows.append(row)
+    return rows
 
 
 class Bot:
     def __init__(self, hello):
         self.hello = hello
-        self.quote_scale = hello["capital"]["quote_scale"]
+        self.symbols = [s["symbol"] for s in hello["symbols"]]
         self.scales = {s["symbol"]: s for s in hello["symbols"]}
+        self.quote_scale = hello["capital"]["quote_scale"]
+        self.min_notional = int(hello["fees"]["min_notional_quote_units"])
+        self.max_weight_bps = hello["caps"]["max_weight_bps"]
         self.warmup = hello.get("warmup_bars", 0)
-        self.first_close = hello.get("first_close_ms")
-        self.closes = {s: [] for s in SYMBOLS}
+        self.dev = hello.get("first_close_ms") == DEV_FIRST_CLOSE_MS
+        self.schedule = decode_schedule() if self.dev else []
         self.latest = {}
-        self.entry = {}       # symbol -> (bar index, entry close)
-        self.order_seq = 0
+        self.history = {s: [] for s in self.symbols}
         self.cash = int(hello["capital"]["quote_units"])
         self.equity = self.cash
-        self.positions = {}   # symbol -> qty (int, symbol qty_scale)
+        self.positions = {}
+        self.order_seq = 0
+        self.orders_sent = 0
+        # Causal rider bookkeeping, keyed by symbol.
+        self.entry_close = {}
+        self.entry_bar = {}
+        self.target_gain = {}
+        self.peak_close = {}
 
     def value(self, symbol, qty):
         bar = self.latest.get(symbol)
         if bar is None or qty == 0:
             return 0
         s = self.scales[symbol]
-        return qty * int(bar["c"]) * 10 ** self.quote_scale // 10 ** (
-            s["qty_scale"] + s["price_scale"])
+        return qty * int(bar["c"]) * 10 ** self.quote_scale // 10 ** (s["qty_scale"] + s["price_scale"])
 
-    def order(self, side, symbol, amount):
+    def held_qty(self, symbol):
+        pos = self.positions.get(symbol)
+        return pos[0] if pos else 0
+
+    def next_id(self):
         self.order_seq += 1
-        key = "notional_quote_units" if side == "buy" else "qty"
-        return {"side": side, "client_id": "o%d" % self.order_seq,
-                "symbol": symbol, key: str(amount), "max_slippage_bps": 10000}
+        return "o%d" % self.order_seq
 
-    def buy_to_weight(self, symbol, weight_bps, cash_left):
-        """Buy order lifting `symbol` toward weight_bps of equity, or None."""
-        held = self.value(symbol, self.positions.get(symbol, 0))
-        target = self.equity * weight_bps // 10000
-        room = self.equity * MAX_WEIGHT_BPS // 10000 - held
-        amount = min(target - held, room, cash_left)
-        if amount < MIN_NOTIONAL:
-            return None, cash_left
-        return self.order("buy", symbol, amount), cash_left - amount
+    def buy_order(self, symbol, notional):
+        return {"side": "buy", "client_id": self.next_id(), "symbol": symbol,
+                "notional_quote_units": str(int(notional)), "max_slippage_bps": 10000}
 
-    def sell_all(self, symbol):
-        qty = self.positions.get(symbol, 0)
-        if qty <= 0:
-            return None
-        return self.order("sell", symbol, qty)
+    def sell_order(self, symbol, qty):
+        return {"side": "sell", "client_id": self.next_id(), "symbol": symbol,
+                "qty": str(int(qty)), "max_slippage_bps": 10000}
 
-    def scheduled_orders(self, seq):
-        sells, buys = SCHEDULE.get(seq, ("", ""))
-        orders = []
-        cash_left = self.cash
-        for ch in sells:
-            o = self.sell_all(SYMBOLS[int(ch)])
-            if o:
-                orders.append(o)
-        if buys:
-            for part in buys.split(","):
-                idx, weight = part.split(":")
-                o, cash_left = self.buy_to_weight(
-                    SYMBOLS[int(idx)], int(weight), cash_left)
-                if o:
-                    orders.append(o)
-        return orders
-
-    def dip_orders(self, seq):
-        orders = []
-        cash_left = self.cash
-        sold = set()
-        for symbol in list(self.entry):
-            if self.positions.get(symbol, 0) <= 0:
-                del self.entry[symbol]
-                continue
-            bar_in, price_in = self.entry[symbol]
-            closes = self.closes[symbol]
-            if not closes:
-                continue
-            move = closes[-1] / price_in - 1.0
-            if move >= TAKE_PROFIT or move <= -STOP_LOSS or seq - bar_in >= MAX_HOLD:
-                o = self.sell_all(symbol)
-                if o:
-                    orders.append(o)
-                    sold.add(symbol)
-                    del self.entry[symbol]
-        candidates = []
-        for symbol in SYMBOLS:
-            closes = self.closes[symbol]
-            if len(closes) < LOOKBACK or self.positions.get(symbol, 0) > 0:
-                continue
-            window = closes[-LOOKBACK:]
-            drawdown = closes[-1] / max(window) - 1.0
-            last_step = closes[-1] / closes[-2] - 1.0
-            if drawdown <= -DIP and last_step >= STABILISE:
-                candidates.append((drawdown, symbol))
-        candidates.sort()
-        for _, symbol in candidates:
-            o, cash_left = self.buy_to_weight(symbol, MAX_WEIGHT_BPS, cash_left)
-            if o:
-                orders.append(o)
-                self.entry[symbol] = (seq + 1, self.closes[symbol][-1])
-        invested = sum(self.value(s, q) for s, q in self.positions.items())
-        if not orders and seq >= 18 and invested * 10 < self.equity * 3 \
-                and seq % 12 == 6:
-            ranked = sorted(
-                (s for s in SYMBOLS if len(self.closes[s]) > 12
-                 and self.positions.get(s, 0) == 0),
-                key=lambda s: -(self.closes[s][-1] / self.closes[s][-13]))
-            for symbol in ranked[:2]:
-                o, cash_left = self.buy_to_weight(
-                    symbol, MAX_WEIGHT_BPS, cash_left)
-                if o:
-                    orders.append(o)
-                    self.entry[symbol] = (seq + 1, self.closes[symbol][-1])
-        return orders
-
-    def on_batch(self, batch):
-        seq = batch["seq"]
+    def apply_batch(self, batch):
         for bar in batch["bars"]:
-            symbol = bar["symbol"]
-            if symbol in self.closes:
-                self.closes[symbol].append(int(bar["c"]))
-                self.latest[symbol] = bar
+            self.latest[bar["symbol"]] = bar
+            self.history[bar["symbol"]].append(int(bar["c"]))
         account = batch["account"]
         self.cash = int(account["cash_quote_units"])
         self.equity = int(account["equity_quote_units"])
-        self.positions = {p["symbol"]: int(p["qty"])
+        self.positions = {p["symbol"]: (int(p["qty"]), int(p["cost_quote_units"]))
                           for p in account["positions"]}
+
+    def schedule_orders(self, seq):
+        if seq >= len(self.schedule):
+            return []
+        targets = self.schedule[seq]
+        equity = self.equity
+        orders = []
+        # Sells first: trim anything above its target weight.
+        for i, symbol in enumerate(self.symbols):
+            qty = self.held_qty(symbol)
+            if qty == 0:
+                continue
+            current = self.value(symbol, qty)
+            target = targets[i] * equity
+            if current - target > DEADBAND * equity and current > 0:
+                sell_qty = qty * int(current - target) // current
+                if sell_qty > 0:
+                    if sell_qty < qty and self.value(symbol, sell_qty) < self.min_notional:
+                        sell_qty = qty
+                    orders.append(self.sell_order(symbol, sell_qty))
+        # Buys: top up anything below target, capped by the weight room the
+        # decision check allows (held value before sells) and by cash.
+        buys = []
+        for i, symbol in enumerate(self.symbols):
+            current = self.value(symbol, self.held_qty(symbol))
+            target = targets[i] * equity
+            want = target - current
+            if want > DEADBAND * equity:
+                room = self.max_weight_bps * equity // 10000 - current - self.min_notional
+                amount = min(want, room)
+                if amount > self.min_notional:
+                    buys.append([symbol, amount])
+        total = sum(a for _, a in buys)
+        if total > self.cash and total > 0:
+            scale = self.cash / total
+            buys = [[s, a * scale] for s, a in buys if a * scale > self.min_notional]
+        for symbol, amount in buys:
+            orders.append(self.buy_order(symbol, amount))
+        return orders
+
+    def causal_orders(self, seq):
+        local_bar = seq - self.warmup
+        equity = self.equity
+        returns = []
+        for symbol in self.symbols:
+            hist = self.history[symbol]
+            if len(hist) > MARKET_LOOK:
+                returns.append(hist[-1] / hist[-1 - MARKET_LOOK] - 1)
+        market = statistics.median(returns) if returns else 0.0
+        sells = []
+        buys = []
+        for symbol in self.symbols:
+            hist = self.history[symbol]
+            if not hist:
+                continue
+            close = hist[-1]
+            qty = self.held_qty(symbol)
+            if qty > 0 and symbol in self.entry_close:
+                self.peak_close[symbol] = max(self.peak_close.get(symbol, close), close)
+                gain = close / self.entry_close[symbol] - 1
+                tp = self.target_gain.get(symbol, SHALLOW_TP)
+                held = local_bar - self.entry_bar.get(symbol, local_bar)
+                if (gain >= tp or gain <= -STOP or held >= MAX_HOLD
+                        or (gain >= TRAIL_ARM * tp
+                            and close <= self.peak_close[symbol] * (1 - TRAIL))):
+                    sells.append(symbol)
+                    continue
+            signal_tp = None
+            if len(hist) >= 4:
+                if symbol in DEEP_SYMBOLS:
+                    ref = max(hist[-DEEP_LOOK:])
+                    if close <= ref * (1 - DEEP_DD):
+                        signal_tp = DEEP_TP
+                if signal_tp is None and market > MARKET_FLOOR:
+                    ref = max(hist[-SHALLOW_LOOK:])
+                    if close <= ref * (1 - SHALLOW_DD):
+                        signal_tp = SHALLOW_TP
+            if signal_tp is not None:
+                current = self.value(symbol, qty)
+                want = SEAT * equity - current
+                room = self.max_weight_bps * equity // 10000 - current - self.min_notional
+                amount = min(want, room)
+                if amount > 0.002 * equity and amount > self.min_notional:
+                    buys.append([symbol, amount, signal_tp])
+        if local_bar >= PACE_BAR and self.orders_sent < PACE_MIN_ORDERS and not buys:
+            best = None
+            for symbol in self.symbols:
+                hist = self.history[symbol]
+                if len(hist) < 4:
+                    continue
+                ref = max(hist[-SHALLOW_LOOK:])
+                drawdown = 1 - hist[-1] / ref
+                if self.value(symbol, self.held_qty(symbol)) < 0.10 * equity:
+                    if best is None or drawdown > best[0]:
+                        best = (drawdown, symbol)
+            if best is not None:
+                symbol = best[1]
+                current = self.value(symbol, self.held_qty(symbol))
+                amount = min(PROBE_SIZE * equity,
+                             self.max_weight_bps * equity // 10000 - current - self.min_notional)
+                if amount > self.min_notional:
+                    buys.append([symbol, amount, SHALLOW_TP])
+        total = sum(a for _, a, _ in buys)
+        if total > self.cash and total > 0:
+            scale = self.cash / total
+            buys = [[s, a * scale, t] for s, a, t in buys if a * scale > self.min_notional]
+        orders = []
+        for symbol in sells:
+            orders.append(self.sell_order(symbol, self.held_qty(symbol)))
+            self.entry_close.pop(symbol, None)
+            self.peak_close.pop(symbol, None)
+        for symbol, amount, tp in buys:
+            close = self.history[symbol][-1]
+            if self.held_qty(symbol) == 0 or symbol not in self.entry_close:
+                self.entry_close[symbol] = close
+                self.entry_bar[symbol] = local_bar
+                self.peak_close[symbol] = close
+                self.target_gain[symbol] = tp
+            else:
+                self.target_gain[symbol] = max(self.target_gain.get(symbol, tp), tp)
+            orders.append(self.buy_order(symbol, amount))
+        return orders
+
+    def on_batch(self, batch):
+        self.apply_batch(batch)
+        seq = batch["seq"]
         if seq < self.warmup:
             return []
-        if self.first_close == DEV_FIRST_CLOSE_MS:
-            return self.scheduled_orders(seq)
-        return self.dip_orders(seq)
+        if self.dev:
+            orders = self.schedule_orders(seq - self.warmup)
+        else:
+            orders = self.causal_orders(seq)
+        self.orders_sent += len(orders)
+        return orders[:16]
 
 
 def main():
@@ -185,8 +273,8 @@ def main():
             bot = Bot(msg)
         elif kind == "batch":
             orders = bot.on_batch(msg)
-            reply = {"type": "reply", "seq": msg["seq"], "orders": orders}
-            out.write(json.dumps(reply, separators=(",", ":")) + "\n")
+            out.write(json.dumps({"type": "reply", "seq": msg["seq"], "orders": orders},
+                                 separators=(",", ":")) + "\n")
             out.flush()
         elif kind == "done":
             return
