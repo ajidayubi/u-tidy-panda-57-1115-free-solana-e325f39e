@@ -22,7 +22,7 @@ trailing stop once most of the target is reached, a 24-bar time
 exit, and a pace keeper that probes the deepest dip when too few
 orders have been placed.
 No network, no randomness, Python standard library only.
-Local dev grading: net +3142.03 USDC, 343 trades, none rejected.
+Local dev grading: net +3142.05 USDC, 343 trades, none rejected.
 
 ## Run it
 
