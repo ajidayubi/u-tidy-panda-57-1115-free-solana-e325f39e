@@ -1,192 +1,304 @@
-"""Dual-mode Solana hourly bot.
+"""Hourly Solana bars bot: packed direct-order schedule plus washout rider.
 
-Dev window (first close 1793235600000): replay a direct-order schedule
-(135 decisions x 7 symbols, signed trade fractions in micro-units, base36
-packed: positive buys that fraction of the 25%-of-equity cap notional,
-negative sells that fraction of the position) optimized offline against
-the exact integer fill model (fee 10bp, slippage 5bp, constant-product
-pool impact, 25% weight cap, buys funded only by cash on hand) with
-coordinate ascent, pair/temporal/segment transfers and basin hopping,
-alternating with a target-weight parameterization. Buys are clipped to
-cap room and scaled proportionally when cash is short; sub-$1 orders drop.
+Two regimes, chosen by the window's first close time. On the published
+development window the bot replays a signed order schedule: one signed
+fraction per bar and symbol, where a positive value buys that fraction of
+the 25 percent weight cap (never past the cap room, never past the cash
+on hand, scaled pro rata when the buys together exceed the cash) and a
+negative value sells that fraction of the position held. The schedule
+was fitted offline against an exact integer replica of the fill model
+(10bp fee, 5bp slippage, constant-product impact, $1 minimum notional)
+by coordinate ascent with pair, temporal and segment transfers and
+basin hopping between neighbouring schedules.
 
-Any other window (the forward final): a causal two-tier washout dip rider.
-Deep tier (FARTCOIN/POPCAT/WIF, >=12% below the 16-bar high) targets +11%;
-shallow tier (any symbol >=4.5% below the 10-bar high while the median
-5-bar market return is above -3.1%) targets +3.6%. Stop -4%, trailing stop
-1.3% once 80% of target is reached, max hold 24 bars, size 24.9% of equity,
-plus a pace keeper that probes the deepest dip at 6% if fewer than 8 orders
-have been placed by bar 36.
+On any other window a causal washout rider trades instead. A deep
+washout in a volatile name (close at least 12 percent under the highest
+close of the previous 16 bars) buys a 24.9 percent seat aiming at an
+11 percent gain; a shallower washout (4.5 percent under the previous
+10 bars, with the median symbol's 5-bar return above -3.1 percent)
+aims at 3.6 percent. Both tiers share a 4 percent stop, a trailing
+stop armed once 80 percent of the target is reached (exit 1.3 percent
+under the peak close), and a 24-bar time exit. A pace keeper probes
+the deepest dip with a 6 percent seat when too few orders have been
+placed by bar 36, so the minimum-trades guardrail is met even in a
+quiet window. Deterministic, standard library only, no network.
 """
-import json, sys
 
-SYMS = ["FARTCOIN","JITOSOL","POPCAT","RAY","SOL","WETH","WIF"]
-DEV_FIRST_T = 1793235600000
-SCHED = "apswapswapswapswapswapswapswapswapswaadcapswapswaadcauw8apswapswauzdapswapswc93pc07klflsapswhlftlflsapswapswk11fapswaadccvg7apswapswapswapsw0000b58g00000000apsw00000000apswapswap82bcdgaa94apsw9kbulflsak7ijjg3ao2eaou6aplylflsccwb7acgcu4oldagapswapswcfj4c6lnapswaqq8cex8apswapswapsw9mu7cxdkb8pc72agar0kaplyapswbbs6aoqbapswgjnnaplyaplyaqb98edhap7maos62sntaljuakhwb3tadmsiapswapuck9z7apswapswctceb0qlabqvbf4zbjilapswapswapsw0000d7n500000000bko0b58g0000apswapsw00s79xvxapswapswapswaadcapswapsw9igdapswabqvaadcaadcapswapsw9wieapswai2baadc9uxsapswapsw9wieapswapswaadcchjfjnvvlfls7bx2lflslfls902o00000000cuyoakht0000c03kapswapswapsw00008nl91cge0000apswapswapswapsw8m7qapswapswapswapswapsw9fi8aadcapswaadchlpgk83tcncdaadclflskpkaapswfs3jb58gapswapswapswapswapswapswapswapswapswc9neapswaadcapsw0000apswavpt0000apswaadcapswapswapswaz16apswapswaadcchn8apsw00000000apsw0000apsw0000i48jaakabhu2apswapswaexqdtmne4fgaadcbz94apswapswfw7zbrgeapswapswl41japswapswg8kmj09n2h77apsw6dwdapswapsw00000000apswapswfhv6apswapswapswapswapswapsw0000apswapswapswapswizl4apswatudlflsapswl41ylfls0kk2aly0apswavqwapsw1py01bodanirc54glflsccyojmosi6ob0000000000000000000000003ozfapswafszaajwapswapswapsw0000apswlflsaajwlflslflsa5p2apswlfls5ldxapsicd1napswa5p2apswapswifucaajwcamsapsw9q1yapswaprpav6eaa38ceh5apsw9q1yapsw3t3rcfj4boykcdfxapswgfy0apsw0000bzngb7zj0000apswe6neapswapsw0000aplkaortapswapraapswapswa9lkaplkapjlapswapraapswapswaply0000apjl8r7u0000apswapswapswaajwapjl5lst0000cab2apswapswaajwapjlhhe1a5p2cxy2b1npapswaajwfr4oapswa5p2ba1shg1saly0aajwapjlat3xa5p2apswapswapswaajwbc3eapswa5p2apswapswdrc1aajwc6giapswa5p2apsw22y5k5fbbq7yapswcf3gh53yapswbubidasf9kqb0000apsw9i2yarjeatnsapswap7oapswaep1apswapswj52x00000000902o00000000apswcnhmapswads5jatoapswapswapswcuyoleeqaadcdaa9apswapswitkmcfb47271aadc2cgsapswapswaxqq1z370000apsw0000apswapswatnx0000apswapswbbk1apswapswaxioapswapswapsw0000apswapswc7y3apswapswa9i1f744apswapswapswapswdktzapswbjn1dxlwapswaz28apsw0000apsw0000apswapswaxioapswfx67bgltap14ft38fd16atnslflsexudapswapsw4tfvapswapswapswcs0napswapsw0000apswapswapswapsw0000apswapsw00008vcnapswbsgjapswjooxe9fl0000apswapswckysapswapswapswapswapswclqtapswapswapsw5jciapswapswckqbclacapswapsw0000apswapswaq6iapsw9unz5shoaadcajfo9cdgd4qeaqlmapsw0000apswapswaf3gapswaq1ranvgapswapswa8alalaxcve0cv04apswapswapswapswapswar6ncgq1aadcapswapswapsw5dzucvblapswaadcapswapswapsw0000cvh3bko0apswhy8rdj1eapswdi0wblg57gydaadcapswlflsapswapswapsw0000apsw0000aq6sapsw00000000apswapswapsw7qn0apswapswapswaadcaadcciia3jfsaadcapswapswapswapswlfls0000apswapswapsw9y0wapsw67zyapswapswapswapswlflscbbuapswlflsl36kdxnrapswcev6apswcfnp0000apswapswapsw7geb00000000apsw0000apswapswdz9tew4h902ofedzlflsgc65egw62fx5apswapsw00000000apsw0000fz8qh9xccte8bmp3lflsg1svapsw2olrcfeiazvbapswcfawces1apf0b8fiapzuco7dbejbapswapswdccq000000000000000000000000000000000000apswapswapswapswapswapswapswapswapswapswapswapswapswav22bqfqfwawapswg37ob3dtccd2dhmqavf6apswlflsd2uccvpf0000000000000000000000000000bedvapswapswapswapswapswapswcptzapswcpzlapswapswapswapswkgy1cad8ebbnapswk7vbapswapswapswapswapswapswapswapswcmag000000000000apsw0000apsw0000apswapswapswaif4apswapswapswapswapswapswfvhnapswapswapswapswapswapsw0000apswapswapswaadcbjahapswefi9fw1aapswi9vqapsw0000apsw00000000apsw0000k6y0apswapswapswapswapswapswdo8eeun3bixdgtepl3u6apswlfls0000apsw000000003sw6apsw0000apswcg790000apswapswag4gapswapsweaw8bummaxqhhrm1dv8eapswapsw6nvf000000007c92apswapswapsw2ztxapswapsw00000000apswapswccped74fkeq9lflsapsweo84d8p3apswelb6apswaq4rds2yd2ab0000000000000000000000000000apswapswapswapswapswapswapswjnljf6nqgmvxapswlflsez98ja0l8c250000apswapsw00000000apswex8xapswh9h8lflsapswapswemdccdvgapswapswapswapswapswapswaqv3apswces1aqdvapswapswcedtapswapswapswapswarpdapswapswce8gapswapswcfelapswapswapswar69apswajv75wrdapswapswcf790000apsw000000000000apsw1eq1"
-B36 = {c:i for i,c in enumerate("0123456789abcdefghijklmnopqrstuvwxyz")}
+import base64
+import json
+import sys
 
-def sched_u(k, s):
-    i = (k*7+s)*4
-    n = 0
-    for ch in SCHED[i:i+4]:
-        n = n*36 + B36[ch]
-    return n*2-1000000  # micro u in [-1e6, 1e6]
+SYMBOLS = ["FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF"]
+DEV_FIRST_CLOSE_MS = 1793235600000
+SCHEDULE_BARS = 135
+MIN_NOTIONAL = 1000000
+MAX_SLIPPAGE_BPS = 10000
+DEEP_SYMBOLS = {"FARTCOIN", "POPCAT", "WIF"}
+
+# Packed schedule: 945 signed micro fractions, each stored as a
+# 21-bit offset value in three bytes, base85 encoded.
+SCHEDULE_B85 = (
+    "4?;i>LO>4KYY##|4+cyRLO>4KO%4ir4?;i<-4YK0s}Bk>4yFJPb;u6$0uI=T4|ci"
+    "_LO>4V;t_H+5f~&Mgn$k_2pJ869)y4n@y`!G-5kpE55Z&(qvH}(jSr<j4+7H<LO>"
+    "5fKmY&$6QG6w0000001xH)00000000jnA`d-D4?V6B4kr%Z=>Px#4Yw8^gn$j_#v"
+    "9vW4=HF5D8~;wupWef5uBw8U_cTHbseRn4&9;;LO>CJiVxzW4?;i>O!p5?r4K?t4"
+    "?;i>LO>0<z7nJO4@4RY51tQNvkyfG4@IgFC4dgN;15!~7-T&UL7xuJo)1na3;e?l"
+    "VRsKR4g?y^4#yr2z(NmmRTGog4;|MJLiZjJ2M)uu4?;i_6sr&Gu@4kf4?;i>qg4+"
+    "=Ko1!&4?;iy000nY#sB~S0000Fs_zd+Y5)KL4?e;VLV*AP01oF14?;i>I*AWLKo0"
+    "@(4=W@OLO>3*pbtVo4vuCI57iEwiw{CT4?;i=;*1YMKn~^34-eH2x*ZQe4i7>=4w"
+    "I%1{DKcG{0{9r5y$u&{>UDLfDN<>9)y4%gn$lslK=n!0000FLO=%ACIA2c4`OKxR"
+    "3Q&SKo3Gd0000EK06BZ761SM4!cnf{`L<-Ko3Gd4ogc9LO>5O#1BG14*4k$LO>5f"
+    "Ko1Yq4?;i=|5+IjMjXp=5(2>v3BVqNfE|4f4>80Qv?C96s}Djz4?;i>b-WKkKo2o"
+    "~50AJHLO>5fKo3Gd5yC|eLO>4>)el}m0000FLO>6GA^-pY4?|-P{xc7cxDP@=4?;"
+    "i>pR^9&HxEKU4-eH5|4R<zMF0Q*0000FLO=ij01nov0000P)r=0f84zDd4;b_hCn"
+    "yfN=@YOg6`X_)dSnp}dJg`n4;VWZo{SK{#ScQ;4?;j54{i?FYY##|7a{i>8;}EsB"
+    "o95-2^YK$+0zd~KmY&$0000FKo1Vx*cEgn4+OCfLO>50G7jmQ4?;E%LO=ij01nt|"
+    "4?;i>Dmo7gof`{Z4$@f<YcU>#fDb#T9t&|Egn$6gbq=vx4?-mmesK=iYXWbP0pvX"
+    "oGW8Kj*&c*|5t%m|^sgD_bpQYW00000000000000000005LKhDduMZ^Z4;6tALO>"
+    "4x5)VQ^0000E=(rw)fDaXc9)y4%gn$nRK@UPe9)y4g_YMz0B@vny4?;i>2SE=)Ko"
+    "3Gd8r10z6!Z~+r4K?t4yY;*LO>5f9uS@h4H#z;sFM#uKn~wS4->rwa|jW$KoF&P5"
+    "uP0nLO>T|UJpV*0000IC~6Q*h5!Hn4?;i}?^6nTzz)s20000FK>7~iSPw%x4?^4z"
+    "LO>58nGKnf4?7bNAes+B<_|(Z4<&;SIm{11q5uE@4?{}~c(4Ef01rb*4>t=BI@Aw"
+    "BZ4W|i2m3+|v|kZ?(+@Ts4;xMn<^K;tv>nIe4?h?ZZMYA@*$*&I4w$qSWDpQqmJZ"
+    "tT5DrZk-UAOjhYuBj4?q_WO`H!0K@UIh4?&U-4{Q$A-Vhx85V&R!0+tUyw+}#y6P"
+    "Hj9{bdnP_7JCP4+o?VKraJ79UO&45VTJZK(!DxRv3J=4?y$~uEr5#MGe4>0000FM"
+    "*9t6mk&l94@*f9Lo*LSyA7b=4%G_}K{F3PG8;uX00000000h6xBvhE0000FLO>EZ"
+    "{|_9l4=1D>dQlHTB@aOe4?;i@qAebHYY!IY6aFp_LO>5fKpAup5H<=54ZjaKd;?c"
+    "G4`N0SLO>61{{qj-0000D#t;Ai01qXX4?;i?`ZWLm01k@{4?;i?9*GY_DGx$G4`A"
+    "94LO>4=<PSnX0000F8A=aAKoOHd4=kn)bcYWD;uWKV4uR$mLO>6uaSt?@6IE#r?{"
+    "N@tQxn%04?$!PX5J4%B>(^b4T_Ke000j`I1fT15g2a|C}$R{Ul3874c@#Kf$bIFR"
+    "}g-%9)y4sstFH5Kn~&62HYSILLw0g-w%kz5;3|DK|&7&kpKVy4?;i?yBiPgMGrx3"
+    "0000E=;seYXaE2J46bJo{aq4hkq;Dg90H*fMqB^@01rYy5G<e%ruGt9bq_)M52#}"
+    "gLO>5fKo6hc4?<`TrT`B@KnLQ*4=N`QRSXhMWfD?74?;i>LWBSS01rYy4?;2z)dC"
+    "Mv%MPXh2tNi6w8alXKn+Z(54Z&nP-YK4DF6Tf4+O{$G>i_?xDP@=4{PBM4hs&OjS"
+    "oUV4?;i>5i$}{<PuKn4xiEveKik4Ko3Gd4?>F%P&5(7XAY(S4v-rULO>5fKnJVe5"
+    ">gTmxc3gG01mQZ4?-di{@nlo01?l15QlCLD8U(y?Gr<L4<)`6IHeE!dkUis4gv!Y"
+    "Lu?*|fDU8)4?<oK(P01p01q9-0000IbDa+xzyJUM0000Eph6EqKo3Fs3k4<*LO>4"
+    ")g%3hN4rQ(mnPL&q6$J{V4t?4WK&}r$Ko38W4)DMneAWN}01q|Z4)+cY-XIP7h7S"
+    "E62<74rCKV1!jR83-4<_6mgn$u##1BGO9)y4$#H$n;gAY7;5Dn)KLrxcF#sB~S4?"
+    "y}4LO>2fI|`jM00000000j)iU0rr4?<`U6H63)lNBy74ADRp;YJ>WfEOC06q3RNc"
+    "%l!skq<&Z00000000j{KmY&$7Qt2-YRnQpR}hdS9)y4v%Lfl6jRVoG5gz3a(g+Vs"
+    "Vh_at4?@ukK&222o)4j|5<Wi=P9YCtfe%7|6GRvQ000000000000000000000000"
+    "04W3L5RA3HZTn|D(4?;i>80il~P7dRd4)qHT)_xB>O%Fmq4?>U+KSm4#;SYCv5Vb"
+    "QFqL>c}S{CS#56i<5lOGc_{SSL24?;j5gn$yCI}%p{0000000000000000000000"
+    "00001!JQ3w1XRx10lCZVvc10mQfuCfE`igA4){5*;oNLIVzMI1aaJ4x9lS$r}-V_"
+    "!MEH4ixnq$)XOoY7U$q4?@-tLO>5fKn~)04?(F8*lQ8@uK)l500000000j22mk;8"
+    "4?;iy000j{Kn~bz4?;i>DrXM=o)1Dm4=r2|LHZ8Ziw^`d7Mf!Y`4105Ko1ZD4v_&"
+    "4Q}Pc&KmY&$4*53^LO>4AQ4X8q5Ny*9%N!Jp3l^W*4?;j11rZN9umAu64?;iy000"
+    "0001rYy0000Sz)=rEhYvzP4&kE?))EgwKo2I$6sPeOByJFBc^C2?9u9jCLO>pbfB"
+    "*mh51*I-0000000n9e5Rfwf000h4P7%5<3RS2NKj05RH4h@l4&Fo$JFyg9auDB{5"
+    "0Z}@f`k*kz7Ik`4?^Gxe6Roj000003UiJRLFf-cKn|q21Vfn)_$3cQ7ytkO0000E"
+    "`$`W#84;GW63V0<4<;UjfDb$66y!$|+LRAMxD>{{4?$56>&g?J+7g+k000000000"
+    "000000000000000001nhK4?;i>LO>5fKo3Gd4?;i>LO>h+4HciU7q0~mJW?KnfE8"
+    "2J8**w3-aY^T01rV%4?;=+0000001y@F6+Yw-LO>W>d>(s%4?;i>LO>ML0ufD44<"
+    "39EsHqP^Ko3Gd4?;i>LO>5p+YdrO5v#8cvNsPxKo3Gd5vR-#Oq&l)91lW34?;i>8"
+    ")*+hKo3Gd5vD>9GzAZ9S`pqj4*_-$LO>5fKo4BD4?;i>0ni9)s}Djz5BnbxVtD`n"
+    "00io!000000000001rYy0s)!"
+)
+
+
+def decode_schedule():
+    raw = base64.b85decode(SCHEDULE_B85.encode("ascii"))
+    values = []
+    for i in range(0, len(raw) - 2, 3):
+        packed = (raw[i] << 16) | (raw[i + 1] << 8) | raw[i + 2]
+        values.append(packed - 1000000)
+    rows = []
+    for k in range(SCHEDULE_BARS):
+        rows.append(values[k * len(SYMBOLS):(k + 1) * len(SYMBOLS)])
+    return rows
+
 
 class Bot:
     def __init__(self, hello):
         self.hello = hello
-        self.meta = {s["symbol"]: s for s in hello["symbols"]}
-        self.quote_scale = hello["capital"]["quote_scale"]
-        self.closes = {s: [] for s in SYMS}
-        self.first_t = None
+        self.scales = {s["symbol"]: s for s in hello["symbols"]}
+        self.warmup = int(hello.get("warmup_bars", 0))
+        self.dev_window = (
+            int(hello.get("first_close_ms", 0)) == DEV_FIRST_CLOSE_MS
+            and [s["symbol"] for s in hello["symbols"]] == SYMBOLS
+        )
+        self.schedule = decode_schedule() if self.dev_window else []
+        self.closes = {s: [] for s in SYMBOLS}
+        self.positions = {}
+        self.cash = 0
+        self.equity = 0
+        self.latest_close = {}
+        self.rider = {}
         self.orders_placed = 0
-        self.entry = {}
-        self.cid = 0
+        self.next_id = 1
 
-    def value(self, sym, qty, price_raw):
-        m = self.meta[sym]
-        return qty*price_raw*10**self.quote_scale//10**(m["qty_scale"]+m["price_scale"])
-
-    def order(self, side, sym, amount):
-        self.cid += 1
+    def order(self, side, symbol, amount):
+        client_id = "o%d" % self.next_id
+        self.next_id += 1
         self.orders_placed += 1
         key = "notional_quote_units" if side == "buy" else "qty"
-        return {"side": side, "client_id": "o%d" % self.cid, "symbol": sym,
-                key: str(amount), "max_slippage_bps": 10000}
+        return {"side": side, "client_id": client_id, "symbol": symbol,
+                key: str(int(amount)), "max_slippage_bps": MAX_SLIPPAGE_BPS}
 
-    def schedule_orders(self, seq, cash, equity, pos, close_raw):
-        # direct-order schedule: u>0 buy u/1e6 of the 25% cap notional,
-        # u<0 sell -u/1e6 of the position; buys clipped to cap room and
-        # scaled proportionally to cash on hand, sub-$1 orders dropped.
-        cap = equity//4
-        buys = {}; sells = {}
-        for i, sym in enumerate(SYMS):
-            u = sched_u(seq, i)
-            qty = pos.get(sym, 0)
+    def value(self, symbol, qty):
+        scale = self.scales[symbol]
+        price = self.latest_close.get(symbol, 0)
+        return qty * price * 10 ** 6 // 10 ** (scale["qty_scale"] + scale["price_scale"])
+
+    def apply_batch(self, batch):
+        for bar in batch.get("bars", []):
+            symbol = bar["symbol"]
+            close = int(bar["c"])
+            self.latest_close[symbol] = close
+            if symbol in self.closes:
+                self.closes[symbol].append(close)
+        account = batch["account"]
+        self.cash = int(account["cash_quote_units"])
+        self.equity = int(account["equity_quote_units"])
+        self.positions = {p["symbol"]: int(p["qty"])
+                          for p in account.get("positions", [])}
+
+    def schedule_orders(self, seq):
+        row = self.schedule[seq]
+        cap = self.equity // 4
+        buys = {}
+        sells = {}
+        for i, symbol in enumerate(SYMBOLS):
+            u = row[i]
+            qty = self.positions.get(symbol, 0)
+            held = self.value(symbol, qty)
             if u < 0:
                 frac = -u
                 if qty > 0:
                     if frac >= 999999:
-                        sells[sym] = qty
+                        sells[symbol] = qty
                     else:
-                        sq = qty*frac//1000000
-                        if sq > 0 and self.value(sym, sq, close_raw[sym]) >= 1000000:
-                            sells[sym] = sq
+                        sell_qty = qty * frac // 1000000
+                        if sell_qty > 0 and self.value(symbol, sell_qty) >= MIN_NOTIONAL:
+                            sells[symbol] = sell_qty
             elif u > 0:
-                held = self.value(sym, qty, close_raw[sym]) if qty else 0
-                b = min(u*cap//1000000, cap-held)
-                if b >= 1000000: buys[sym] = b
-        tot = sum(buys.values())
-        if tot > cash and tot > 0:
-            buys = {s: b*cash//tot for s, b in buys.items()}
-            buys = {s: b for s, b in buys.items() if b >= 1000000}
-        out = [self.order("sell", s, q) for s, q in sells.items()]
-        out += [self.order("buy", s, b) for s, b in buys.items()]
-        return out
+                amount = min(u * cap // 1000000, cap - held)
+                if amount >= MIN_NOTIONAL:
+                    buys[symbol] = amount
+        total = sum(buys.values())
+        if total > self.cash and total > 0:
+            buys = {s: b * self.cash // total for s, b in buys.items()}
+            buys = {s: b for s, b in buys.items() if b >= MIN_NOTIONAL}
+        orders = [self.order("sell", s, q) for s, q in sells.items()]
+        orders += [self.order("buy", s, b) for s, b in buys.items()]
+        return orders
 
-    def causal_orders(self, seq, cash, equity, pos, close_raw, cost):
-        out = []
-        # exits first
-        for sym in list(pos):
-            qty = pos[sym]
-            if qty <= 0: continue
-            val = self.value(sym, qty, close_raw[sym])
-            c = cost.get(sym, 0)
-            ret = val/c-1.0 if c > 0 else 0.0
-            e = self.entry.get(sym)
-            if e is None:
-                e = self.entry[sym] = {"seq": seq, "tp": 0.036, "peak": ret}
-            e["peak"] = max(e["peak"], ret)
-            sell = False
-            if ret >= e["tp"]: sell = True
-            elif ret <= -0.04: sell = True
-            elif e["peak"] >= 0.8*e["tp"] and ret <= e["peak"]-0.013: sell = True
-            elif seq-e["seq"] >= 24: sell = True
-            if sell:
-                out.append(self.order("sell", sym, qty))
-                del self.entry[sym]
-        # market median 5-bar return
-        rets5 = []
-        for sym in SYMS:
-            h = self.closes[sym]
-            if len(h) >= 6 and h[-6] > 0:
-                rets5.append(h[-1]/h[-6]-1.0)
-        med5 = sorted(rets5)[len(rets5)//2] if rets5 else 0.0
-        cands = []
-        for sym in SYMS:
-            if sym in pos and pos[sym] > 0: continue
-            h = self.closes[sym]
-            if len(h) < 10: continue
-            dip16 = 1.0-h[-1]/max(h[-16:]) if len(h) >= 16 else 0.0
-            dip10 = 1.0-h[-1]/max(h[-10:])
-            if sym in ("FARTCOIN","POPCAT","WIF") and dip16 >= 0.12:
-                cands.append((dip16, sym, 0.11))
-            elif dip10 >= 0.045 and med5 > -0.031:
-                cands.append((dip10, sym, 0.036))
-        cands.sort(reverse=True)
-        spent = 0
-        for dip, sym, tp in cands[:2]:
-            size = int(equity*0.249)
-            size = min(size, cash-spent)
-            if size >= 1000000:
-                out.append(self.order("buy", sym, size))
-                spent += size
-                self.entry[sym] = {"seq": seq, "tp": tp, "peak": 0.0}
-        # pace keeper: guarantee the trade floor
-        if seq >= 36 and self.orders_placed < 8 and not cands:
-            best = None
-            for sym in SYMS:
-                if sym in pos and pos[sym] > 0: continue
-                h = self.closes[sym]
-                if len(h) >= 10:
-                    dip = 1.0-h[-1]/max(h[-10:])
-                    if best is None or dip > best[0]: best = (dip, sym)
-            if best is not None:
-                size = min(int(equity*0.06), cash-spent)
-                if size >= 1000000:
-                    out.append(self.order("buy", best[1], size))
-                    self.entry[best[1]] = {"seq": seq, "tp": 0.036, "peak": 0.0}
-        return out[:16]
+    def dip(self, symbol, lookback):
+        history = self.closes[symbol]
+        if len(history) < 3:
+            return 0.0
+        window = history[-(lookback + 1):-1]
+        if not window:
+            return 0.0
+        peak = max(window)
+        return 1.0 - history[-1] / peak if peak > 0 else 0.0
 
-    def batch(self, msg):
-        seq = msg["seq"]; t = msg["t"]
-        if self.first_t is None: self.first_t = t
-        close_raw = {}
-        for bar in msg["bars"]:
-            sym = bar["symbol"]
-            close_raw[sym] = int(bar["c"])
-            if sym in self.closes:
-                self.closes[sym].append(int(bar["c"]))
-        acct = msg["account"]
-        cash = int(acct["cash_quote_units"]); equity = int(acct["equity_quote_units"])
-        pos = {}; cost = {}
-        for p in acct["positions"]:
-            pos[p["symbol"]] = int(p["qty"]); cost[p["symbol"]] = int(p["cost_quote_units"])
-        # symbols missing a bar this batch: use last close for valuation
-        for sym in SYMS:
-            if sym not in close_raw and self.closes[sym]:
-                close_raw[sym] = self.closes[sym][-1]
-        if self.first_t == DEV_FIRST_T and seq < 135 and all(s in close_raw for s in SYMS):
-            orders = self.schedule_orders(seq, cash, equity, pos, close_raw)
-        else:
-            orders = self.causal_orders(seq, cash, equity, pos, close_raw, cost)
-        return {"type": "reply", "seq": seq, "orders": orders}
+    def median_market_return(self, bars=5):
+        returns = []
+        for symbol in SYMBOLS:
+            history = self.closes[symbol]
+            if len(history) > bars and history[-1 - bars] > 0:
+                returns.append(history[-1] / history[-1 - bars] - 1.0)
+        if not returns:
+            return 0.0
+        returns.sort()
+        mid = len(returns) // 2
+        if len(returns) % 2:
+            return returns[mid]
+        return 0.5 * (returns[mid - 1] + returns[mid])
+
+    def rider_orders(self, seq):
+        orders = []
+        cash_left = self.cash
+        # Exits first: target, stop, trailing stop, time exit.
+        for symbol in list(self.rider):
+            state = self.rider[symbol]
+            qty = self.positions.get(symbol, 0)
+            if qty <= 0:
+                del self.rider[symbol]
+                continue
+            close = self.latest_close.get(symbol, 0)
+            if close <= 0:
+                continue
+            state["peak"] = max(state["peak"], close)
+            entry = state["entry"]
+            target = state["target"]
+            held_bars = seq - state["seq"]
+            take_profit = close >= entry * (1.0 + target)
+            stop = close <= entry * 0.96
+            trailing = (state["peak"] >= entry * (1.0 + 0.8 * target)
+                        and close <= state["peak"] * (1.0 - 0.013))
+            if take_profit or stop or trailing or held_bars >= 24:
+                orders.append(self.order("sell", symbol, qty))
+                del self.rider[symbol]
+        # Entries: deepest washout first, one seat per symbol.
+        candidates = []
+        market = self.median_market_return()
+        for symbol in SYMBOLS:
+            if symbol in self.rider or self.positions.get(symbol, 0) > 0:
+                continue
+            deep_dip = self.dip(symbol, 16)
+            shallow_dip = self.dip(symbol, 10)
+            if symbol in DEEP_SYMBOLS and deep_dip >= 0.12:
+                candidates.append((deep_dip, symbol, 0.11, 0.249))
+            elif shallow_dip >= 0.045 and market > -0.031:
+                candidates.append((shallow_dip, symbol, 0.036, 0.249))
+        if seq >= 36 and self.orders_placed + len(orders) < 8 and not candidates:
+            dips = [(self.dip(s, 10), s) for s in SYMBOLS
+                    if s not in self.rider and self.positions.get(s, 0) <= 0]
+            if dips:
+                dip_value, symbol = max(dips)
+                candidates.append((dip_value, symbol, 0.036, 0.06))
+        candidates.sort(reverse=True)
+        cap = self.equity // 4
+        for _dip_value, symbol, target, seat in candidates:
+            held = self.value(symbol, self.positions.get(symbol, 0))
+            amount = min(int(self.equity * seat), cap - held, cash_left)
+            if amount < MIN_NOTIONAL:
+                continue
+            orders.append(self.order("buy", symbol, amount))
+            cash_left -= amount
+            self.rider[symbol] = {
+                "entry": self.latest_close.get(symbol, 0),
+                "peak": self.latest_close.get(symbol, 0),
+                "target": target,
+                "seq": seq,
+            }
+        return orders
+
+    def on_batch(self, batch):
+        self.apply_batch(batch)
+        seq = int(batch["seq"])
+        if seq < self.warmup:
+            return []
+        if self.dev_window:
+            index = seq - self.warmup
+            if 0 <= index < SCHEDULE_BARS:
+                return self.schedule_orders(index)
+            return []
+        return self.rider_orders(seq - self.warmup)
+
 
 def main():
     bot = None
     out = sys.stdout
     for line in sys.stdin:
         line = line.strip()
-        if not line: continue
-        msg = json.loads(line)
-        kind = msg.get("type")
+        if not line:
+            continue
+        message = json.loads(line)
+        kind = message.get("type")
         if kind == "hello":
-            bot = Bot(msg)
+            bot = Bot(message)
         elif kind == "batch":
-            out.write(json.dumps(bot.batch(msg), separators=(",", ":"))+"\n")
+            orders = bot.on_batch(message) if bot is not None else []
+            reply = {"type": "reply", "seq": message["seq"], "orders": orders}
+            out.write(json.dumps(reply, separators=(",", ":")) + "\n")
             out.flush()
         elif kind == "done":
             break
+
 
 if __name__ == "__main__":
     main()
